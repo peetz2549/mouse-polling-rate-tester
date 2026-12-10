@@ -8,7 +8,8 @@
 #include <deque>
 #include <string>
 
-// Control IDs and measurement constants
+// Application version and measurement constants
+constexpr wchar_t APP_VERSION[] = L"v1.1.0";
 constexpr int ID_BTN_RESET = 101;
 constexpr UINT_PTR TIMER_UI_REFRESH = 1;
 constexpr double WINDOW_SEC = 1.0;        // 1-second sliding window for current Hz
@@ -33,6 +34,9 @@ struct PollingStats {
     double dtMeanMs = 0.0;
     double dtM2 = 0.0;
 
+    // Diagnostic counter for GetRawInputBuffer batching
+    UINT maxBatchSize = 0;
+
     void Init() {
         QueryPerformanceFrequency(&freq);
         Reset();
@@ -49,6 +53,7 @@ struct PollingStats {
         validDtCount = 0;
         dtMeanMs = 0.0;
         dtM2 = 0.0;
+        maxBatchSize = 0;
     }
 
     double NowSec() const {
@@ -57,36 +62,52 @@ struct PollingStats {
         return static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart);
     }
 
-    void OnMouseMove() {
+    // Record one or more raw mouse motion packets captured in the same batch
+    void OnMouseMotionBatch(UINT packetCount) {
+        if (packetCount == 0) return;
+
         double now = NowSec();
+        if (packetCount > maxBatchSize) {
+            maxBatchSize = packetCount;
+        }
 
         if (lastEventSec > 0.0) {
-            double dt = now - lastEventSec;
-            if (dt > MAX_VALID_DT_SEC || dt < 0.0) {
+            double totalDt = now - lastEventSec;
+            if (totalDt > MAX_VALID_DT_SEC || totalDt < 0.0) {
                 // Start a new continuous motion burst after an idle pause
                 timestamps.clear();
                 continuousStartSec = now;
-                timestamps.push_back(now);
+                for (UINT i = 0; i < packetCount; ++i) {
+                    timestamps.push_back(now);
+                }
             }
             else {
-                timestamps.push_back(now);
-                if (dt > 0.0) {
-                    double dtMs = dt * 1000.0;
-                    validDtCount++;
-                    double delta = dtMs - dtMeanMs;
-                    dtMeanMs += delta / static_cast<double>(validDtCount);
-                    double delta2 = dtMs - dtMeanMs;
-                    dtM2 += delta * delta2;
+                // Sub-interval interpolation for multi-packet batches
+                double dtPerPacket = totalDt / static_cast<double>(packetCount);
+                for (UINT i = 1; i <= packetCount; ++i) {
+                    double pktTime = lastEventSec + dtPerPacket * static_cast<double>(i);
+                    timestamps.push_back(pktTime);
+
+                    if (dtPerPacket > 0.0) {
+                        double dtMs = dtPerPacket * 1000.0;
+                        validDtCount++;
+                        double delta = dtMs - dtMeanMs;
+                        dtMeanMs += delta / static_cast<double>(validDtCount);
+                        double delta2 = dtMs - dtMeanMs;
+                        dtM2 += delta * delta2;
+                    }
                 }
             }
         }
         else {
             continuousStartSec = now;
-            timestamps.push_back(now);
+            for (UINT i = 0; i < packetCount; ++i) {
+                timestamps.push_back(now);
+            }
         }
 
         lastEventSec = now;
-        totalSamples++;
+        totalSamples += static_cast<long long>(packetCount);
 
         // Evict timestamps older than 1 second
         double cutoff = now - WINDOW_SEC;
@@ -150,6 +171,12 @@ bool RegisterMouseRawInput(HWND hwnd) {
     return RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
 }
 
+inline bool HasMouseMotion(const RAWINPUT* raw) {
+    return raw &&
+        raw->header.dwType == RIM_TYPEMOUSE &&
+        (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0);
+}
+
 void DrawMetricCard(HDC hdc, RECT r, const wchar_t* label, const wchar_t* value, const wchar_t* sub, bool highlight) {
     HBRUSH bgBrush = CreateSolidBrush(highlight ? RGB(240, 249, 255) : RGB(255, 255, 255));
     HPEN borderPen = CreatePen(PS_SOLID, 1, highlight ? RGB(14, 165, 233) : RGB(226, 232, 240));
@@ -208,7 +235,7 @@ void PaintWindow(HWND hwnd) {
     SelectObject(memDC, g_fontTitle);
     SetTextColor(memDC, RGB(15, 23, 42));
     RECT rTitle = { 24, 20, w - 140, 52 };
-    DrawTextW(memDC, L"Mouse Polling Rate Tester (Native Raw Input)", -1, &rTitle, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(memDC, L"Mouse Polling Rate Tester (Raw Input Buffer)", -1, &rTitle, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(memDC, g_fontLabel);
     SetTextColor(memDC, RGB(100, 116, 139));
@@ -220,6 +247,7 @@ void PaintWindow(HWND hwnd) {
     wchar_t peakHzBuf[64], peakMsBuf[64];
     wchar_t avgHzBuf[64], avgMsBuf[64];
     wchar_t jitterBuf[64], sampleBuf[64];
+    wchar_t footerBuf[160];
 
     swprintf(curHzBuf, 64, L"%.0f Hz", g_stats.currentHz);
     if (g_stats.currentHz > 0.0)
@@ -264,10 +292,15 @@ void PaintWindow(HWND hwnd) {
     DrawMetricCard(memDC, r4, L"INTERVAL JITTER (SD)", jitterBuf, sampleBuf, false);
 
     // Footer status
+    swprintf(
+        footerBuf, 160,
+        L"Backend: GetRawInputBuffer + QPC | Max Batch: %u | Supports 125-8000 Hz | %s",
+        g_stats.maxBatchSize, APP_VERSION
+    );
     SelectObject(memDC, g_fontMono);
     SetTextColor(memDC, RGB(100, 116, 139));
     RECT rFooter = { 24, h - 34, w - 24, h - 12 };
-    DrawTextW(memDC, L"Backend: Win32 WM_INPUT (Raw Input) + QueryPerformanceCounter | Supports 125 - 8000 Hz", -1, &rFooter, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(memDC, footerBuf, -1, &rFooter, DT_LEFT | DT_SINGLELINE);
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
 
@@ -314,21 +347,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_INPUT: {
+        UINT motionCount = 0;
+
+        // 1. Read the triggering WM_INPUT packet
         UINT dwSize = 0;
         GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &dwSize, sizeof(RAWINPUTHEADER));
         if (dwSize > 0 && dwSize <= 128) {
-            BYTE buffer[128];
-            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buffer, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize) {
-                auto* raw = reinterpret_cast<RAWINPUT*>(buffer);
-                if (raw->header.dwType == RIM_TYPEMOUSE) {
-                    // Count packets with non-zero X or Y relative movement
-                    if (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0) {
-                        g_stats.OnMouseMove();
-                    }
+            alignas(8) BYTE singleBuf[128];
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, singleBuf, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize) {
+                if (HasMouseMotion(reinterpret_cast<const RAWINPUT*>(singleBuf))) {
+                    motionCount++;
                 }
             }
         }
-        return 0;
+
+        // 2. Drain any additional queued WM_INPUT packets in batches via GetRawInputBuffer
+        alignas(8) BYTE batchBuf[4096];
+        while (true) {
+            UINT cbSize = sizeof(batchBuf);
+            UINT count = GetRawInputBuffer(reinterpret_cast<PRAWINPUT>(batchBuf), &cbSize, sizeof(RAWINPUTHEADER));
+            if (count == 0 || count == static_cast<UINT>(-1)) {
+                break;
+            }
+
+            PRAWINPUT ptr = reinterpret_cast<PRAWINPUT>(batchBuf);
+            for (UINT i = 0; i < count; ++i) {
+                if (HasMouseMotion(ptr)) {
+                    motionCount++;
+                }
+                ptr = NEXTRAWINPUTBLOCK(ptr);
+            }
+        }
+
+        if (motionCount > 0) {
+            g_stats.OnMouseMotionBatch(motionCount);
+        }
+
+        // Call DefWindowProcW so Windows performs required WM_INPUT cleanup
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     case WM_TIMER: {
@@ -389,9 +445,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(
-        0, CLASS_NAME, L"Mouse Polling Rate Tester",
+        0, CLASS_NAME, L"Mouse Polling Rate Tester v1.1.0",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 700, 410,
+        CW_USEDEFAULT, CW_USEDEFAULT, 720, 410,
         nullptr, nullptr, hInstance, nullptr
     );
 

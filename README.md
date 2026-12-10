@@ -1,20 +1,22 @@
 # Mouse Polling Rate Tester (Native Windows)
 
-A lightweight, zero-dependency Windows desktop utility written in **C++17** and **Win32 Raw Input API** to accurately measure high-frequency mouse polling rates (**125 Hz – 8,000 Hz**), report intervals (ms), and interval jitter (standard deviation) without web browser bottlenecks.
+A lightweight, zero-dependency Windows desktop utility written in **C++17** and **Win32 Raw Input API (`GetRawInputBuffer`)** to accurately measure high-frequency mouse polling rates (**125 Hz – 8,000 Hz**), report intervals (ms), and interval jitter (standard deviation) without web browser or message-queue bottlenecks.
 
-## Why Native Instead of Web-Based Testers?
+## Why Native `GetRawInputBuffer`?
 
-Browser-based polling rate tests often hit technical limitations, especially on 2,000–8,000 Hz gaming mice:
+Standard mouse testing approaches suffer from progressive bottlenecks as polling rates scale to 4,000–8,000 Hz:
 
-1. **Event Coalescing & VSync Throttling:** Browsers frequently batch pointer events to match display refresh rates or throttle IPC traffic between processes.
-2. **Timer Resolution Clamping:** To mitigate timing side-channel attacks, browsers reduce `performance.now()` precision, making sub-millisecond intervals (e.g., 0.125 ms at 8,000 Hz) inaccurate.
-3. **Runtime Overhead:** Garbage collection and DOM rendering on the main thread can introduce artificial jitter spikes.
+| Method | Event Coalescing | Timestamp Precision | 1,000 Hz | 4,000–8,000 Hz |
+| :--- | :--- | :--- | :---: | :---: |
+| **Web Browser / `WM_MOUSEMOVE`** | Coalesced to display refresh rate (60–240 Hz) | Clamped (~0.1–1 ms) | Inaccurate | Fails |
+| **`WM_INPUT` + `GetRawInputData`** | None (raw HID packets) | Microsecond (QPC) | Accurate | May drop packets under CPU load |
+| **`WM_INPUT` + `GetRawInputBuffer` (v1.1.0)** | None (batch-drained raw HID packets) | Microsecond (QPC) | Accurate | High accuracy (MouseTester-grade) |
 
-This application bypasses those limitations by using:
+### Key Architecture Highlights
 
-- **Win32 Raw Input (`WM_INPUT`):** Captures raw HID mouse packets directly from the OS input stream without pointer acceleration or coalescing.
-- **Hardware High-Resolution Timers (`QueryPerformanceCounter`):** Microsecond-level timestamp precision suitable for 8,000 Hz polling.
-- **Decoupled UI Rendering:** Input sampling runs immediately on `WM_INPUT`, while the double-buffered GDI interface refreshes at a steady 20 FPS so rendering never stalls input capture.
+- **Batch Raw Input Draining (`GetRawInputBuffer`):** Processes the triggering `WM_INPUT` packet and immediately drains all queued raw mouse packets in a single aligned buffer, minimizing context switches and preventing message drops at 8,000 Hz (1 packet every 0.125 ms).
+- **Hardware High-Resolution Timers (`QueryPerformanceCounter`):** Microsecond-level timestamping with sub-interval interpolation for multi-packet batches.
+- **Decoupled UI Rendering:** Input capture executes immediately on arrival while the double-buffered GDI interface refreshes at a steady 20 FPS.
 
 ## Features
 
@@ -22,15 +24,16 @@ This application bypasses those limitations by using:
 - **Peak Polling Rate (Hz & min ms):** Captures maximum sustained report rate (ignores initial startup spikes).
 - **Average Polling Rate (Hz & avg ms):** Computed across active motion only (automatically excludes idle pauses).
 - **Interval Jitter (SD in ms):** Online standard deviation calculated with Welford's algorithm, plus total sample count.
+- **Batch Diagnostics:** Displays the maximum buffered batch size observed during the session.
 - **Zero External Dependencies:** Pure Win32 API (`user32.lib`, `gdi32.lib`), producing a standalone executable under a few hundred KB.
-- **DPI-Aware UI:** Crisp text rendering on high-DPI Windows displays.
-- **Easy Reset:** Click **Reset** or press `R` / `Space` at any time.
+- **DPI-Aware UI & Quick Reset:** Crisp text on scaled displays; press `R`, `Space`, or click **Reset** anytime.
 
 ## Project Structure
 
 ```text
 mouse-polling-rate-tester/
 ├── .gitignore
+├── CHANGELOG.md
 ├── LICENSE
 ├── README.md
 ├── src/
@@ -51,21 +54,20 @@ mouse-polling-rate-tester/
 
 ### Option 1: Visual Studio (IDE)
 
-1. Open **Visual Studio** and click **Create a new project**.
-2. Search for and select **Empty Project (C++, Windows, Console)**, name it `MousePollingTester`, and check **Place solution and project in the same directory**.
-3. In **Solution Explorer**, right-click **Source Files** > **Add** > **Existing Item...** and select `src/main.cpp`.
-4. Right-click the project > **Properties** (`Alt + Enter`), set **Configuration** to `All Configurations` and **Platform** to `All Platforms`, then configure:
+1. Open **Visual Studio** and create or open the `MousePollingTester` **Empty Project (C++, Windows)**.
+2. Ensure `src/main.cpp` is added under **Source Files**.
+3. Open **Project Properties** (`Alt + Enter`), set **Configuration** to `All Configurations` and **Platform** to `x64`, then verify:
    - **Linker > System > SubSystem:** `Windows (/SUBSYSTEM:WINDOWS)`
    - **C/C++ > Language > C++ Language Standard:** `ISO C++17 Standard (/std:c++17)`
    - **Advanced > Character Set:** `Use Unicode Character Set`
-5. *(Recommended for standalone distribution)* Switch **Configuration** to `Release`, then go to **C/C++ > Code Generation > Runtime Library** and select **`Multi-threaded (/MT)`** so the `.exe` runs on other PCs without requiring the Visual C++ Redistributable.
-6. Set the toolbar configuration to **`Release`** and **`x64`**, then press **`Ctrl + Shift + B`** to build.
-7. The compiled executable will be at `x64\Release\MousePollingTester.exe`. Copy it to `build\MousePollingTester.exe` if you plan to run the installer script.
+4. Switch **Configuration** to `Release` > **C/C++ > Code Generation > Runtime Library** > **`Multi-threaded (/MT)`**.
+5. Select **`Release`** and **`x64`** in the toolbar, then press **`Ctrl + Shift + B`** to build.
+6. Copy `x64\Release\MousePollingTester.exe` to `build\MousePollingTester.exe` before compiling the installer.
 
 ### Option 2: Visual Studio Developer Command Prompt (`cl.exe`)
 
 ```bat
-mkdir build
+if not exist build mkdir build
 cl /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE src\main.cpp /Fe:build\MousePollingTester.exe user32.lib gdi32.lib /link /SUBSYSTEM:WINDOWS
 ```
 
@@ -76,16 +78,15 @@ mkdir build -Force
 g++ -O2 -std=c++17 -mwindows -municode src/main.cpp -o build/MousePollingTester.exe -lgdi32 -luser32
 ```
 
-## Building the Windows Installer (with Uninstaller)
+## Building & Upgrading the Windows Installer
 
 1. Build `build\MousePollingTester.exe` using one of the methods above.
 2. Open `installer/installer.iss` in **Inno Setup Compiler**.
 3. Click **Build > Compile** (`Ctrl + F9`).
-4. The installer will be generated at `output\MousePollingTester_Setup_v1.0.0.exe`.
+4. The upgraded installer will be generated at `output\MousePollingTester_Setup_v1.1.0.exe`.
 
-**Installation & Uninstallation:**
-- Installs per-user under `%LOCALAPPDATA%\Programs\MousePollingTester` (no Administrator privileges required).
-- Automatically registers a clean uninstaller accessible via **Windows Settings > Apps > Installed apps**, the **Start Menu** shortcut, or `unins000.exe`.
+**Upgrading from v1.0.0:**
+- Because `installer.iss` keeps the same `AppId`, running `MousePollingTester_Setup_v1.1.0.exe` automatically upgrades an existing `v1.0.0` installation in-place without leaving duplicate entries in **Windows Settings > Apps**.
 
 ## Tips for Accurate High-Polling Tests (4,000–8,000 Hz)
 

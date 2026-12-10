@@ -1,11 +1,11 @@
-; Inno Setup script for Mouse Polling Rate Tester
+; Inno Setup script for Mouse Polling Rate Tester (v1.1.0)
 #define MyAppName "Mouse Polling Rate Tester"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Open Source Utility"
 #define MyAppExeName "MousePollingTester.exe"
 
 [Setup]
-; Unique application GUID for upgrades and clean uninstallation
+; Keep the exact same AppId across versions to enable seamless in-place upgrades
 AppId={{8F3A9C21-4B7D-4E12-9A6F-2C8D5E103B44}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -20,6 +20,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
+; Close running instance automatically during upgrade if needed
+CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
