@@ -1,0 +1,29 @@
+# Build outputs
+build/
+output/
+x64/
+x86/
+Debug/
+Release/
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Visual Studio temporary files
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.vcxproj.user
+*.VC.db
+*.VC.opendb
+ipch/
+
+# OS generated files
+.DS_Store
+Thumbs.db
